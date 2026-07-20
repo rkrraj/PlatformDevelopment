@@ -76,7 +76,7 @@ The `.gitignore` template for Terraform excludes `.terraform/` directories, `*.t
 Go to **Settings → Branches → Add rule** for branch name pattern `main`:
 
 - [x] Require a pull request before merging
-- [x] Require approvals: **1** (TOMRA reviewer, not Cognizant)
+- [x] Require approvals: **1** 
 - [x] Require status checks to pass before merging — add: `validate`
 - [x] Require branches to be up to date before merging
 - [x] Do not allow bypassing the above settings
@@ -1221,7 +1221,7 @@ The `pr-validate.yml` workflow runs automatically:
 - tflint
 - tfsec
 
-If all pass, request review from a TOMRA team member (not Cognizant for the first PROD-bound change).
+If all pass, request review from a team member (for the first PROD-bound change).
 
 ---
 
@@ -1247,7 +1247,7 @@ git tag release/sit-20260815
 git push origin release/sit-20260815
 ```
 
-This triggers `deploy-sit.yml`. GitHub pauses and asks the SIT reviewer (TOMRA QA lead) to approve. After approval, the same Terraform code runs against `flow-sit` with SIT variable values.
+This triggers `deploy-sit.yml`. GitHub pauses and asks the SIT reviewer to approve. After approval, the same Terraform code runs against `flow-sit` with SIT variable values.
 
 ---
 
