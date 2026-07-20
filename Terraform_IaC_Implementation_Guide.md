@@ -1,6 +1,5 @@
 # Terraform IaC Implementation Guide
 ## AIS Landing Zone — Project Flow
-**Audience:** Integration Architect (new to team)  
 **Scope:** End-to-end guide — GitHub repo setup → module structure → environment config → CI/CD pipeline → first deployment  
 **Date:** July 2026
 
