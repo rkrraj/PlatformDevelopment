@@ -1,5 +1,6 @@
 # Terraform IaC Implementation Guide
 ## AIS Landing Zone — Project Flow
+**Audience:** Integration Architect (new to team)  
 **Scope:** End-to-end guide — GitHub repo setup → module structure → environment config → CI/CD pipeline → first deployment  
 **Date:** July 2026
 
@@ -29,30 +30,134 @@ Terraform is a tool that reads `.tf` files you write, compares them against what
 You write .tf files  →  terraform plan (shows what will change)  →  terraform apply (makes it happen)
 ```
 
-### Why one repository, four environment folders
+### Why one repository, three layers
 
-The same Terraform code runs in DEV, SIT, UAT, and PROD. The only difference between environments is the values — names, sizes, feature flags. Those live in `terraform.tfvars` files, one per environment. The code itself never changes between environments.
+The same Terraform code deploys to non-prod and prod. The only difference between them is the values — resource names, SKU sizes, feature flags. Those values live in `terraform.tfvars` files, one per layer deployment. The code itself never changes between environments.
 
 ```
-environments/dev/terraform.tfvars   ← "use small SKU, relaxed settings"
-environments/prod/terraform.tfvars  ← "use premium SKU, strict settings"
+shared-foundation/nonprod/terraform.tfvars   ← "10.162.7.0/24, nonprod subnets"
+shared-foundation/prod/terraform.tfvars      ← "separate prod IP range"
+
+platform/nonprod/terraform.tfvars            ← "Developer APIM SKU, Standard SB"
+platform/prod/terraform.tfvars               ← "Premium APIM SKU, Premium SB"
 ```
 
-Same code → different values → different environments. This guarantees PROD is not a surprise — it is exactly what ran in UAT.
+Same code → different values → different environments. This guarantees PROD is not a surprise — it is exactly what ran in the non-prod layer.
 
 ### What "state" means
 
-Terraform keeps a record of everything it has created — called the **state file**. It lives in an Azure Storage Account (not on anyone's laptop). Every time you run Terraform it reads the state, checks Azure, and works out what needs to change. Each environment has its own state file so DEV state and PROD state never mix.
+Terraform keeps a record of everything it has created — called the **state file**. It lives in an Azure Storage Account (not on anyone's laptop). Every time you run Terraform it reads the state, checks Azure, and works out what needs to change. Each layer has its own state file — foundation, platform, and each integration — so changes to one layer never touch another.
 
 ### What modules are
 
-Instead of writing the same APIM configuration four times (once per environment), you write it once as a **module** and call it from each environment's `main.tf`. A module is just a folder of `.tf` files with input variables and output values.
+Instead of writing the same APIM configuration for both nonprod and prod, you write it once as a **module** and call it from each layer's `main.tf`. A module is just a folder of `.tf` files with input variables and output values.
 
 ```
-modules/api-management/   ← written once
-environments/dev/main.tf  ← calls the module with dev values
-environments/prod/main.tf ← calls the same module with prod values
+modules/api-management/      ← written once
+platform/nonprod/main.tf     ← calls the module with nonprod values (Developer SKU)
+platform/prod/main.tf        ← calls the same module with prod values (Premium SKU)
 ```
+
+### Three-layer architecture — why it matters
+
+This is the most important concept in the repo design. The AIS platform has three distinct layers that must be kept separate:
+
+```
+Layer 1 — shared-foundation    Spoke VNet, subnets, NSGs, peering
+                               Deployed once per subscription
+                               Everything else depends on this
+
+Layer 2 — platform             Shared AIS services: APIM, Key Vault,
+                               Service Bus namespace, Event Grid domain
+                               Deployed once, shared by ALL integrations
+                               Reads Layer 1 outputs
+
+Layer 3 — integrations         Per-integration resources: Logic App
+                               workflows, Function Apps, specific queues,
+                               specific APIM API definitions
+                               One folder per integration
+                               Deployed independently
+                               Reads Layer 2 outputs
+```
+
+**Why not put everything in one folder?**
+
+If all 6 integrations and the shared platform live in one `main.tf`, every deployment touches everything. A change to one Logic App triggers a plan across all APIM policies, all queues, all Function Apps. This slows delivery, increases risk, and means teams cannot work independently.
+
+With three layers:
+- A change to integration A does not touch integration B
+- Platform resources (APIM, Key Vault) deploy and stabilise once — integrations build on top
+- Adding a new integration = add one new folder, no changes to platform layer
+- Each layer has its own state file and its own pipeline
+
+**How layers communicate**
+
+Each layer exposes outputs. The next layer reads them via `terraform_remote_state`:
+
+```
+Layer 1 outputs → subnet IDs, VNet ID, resource group name
+Layer 2 reads Layer 1 outputs → knows which subnet to inject APIM into
+Layer 2 outputs → APIM ID, Key Vault ID, Service Bus namespace name
+Layer 3 reads Layer 2 outputs → knows where to register its API, which namespace to add queues to
+```
+
+---
+
+### IPAM, Hub-Spoke, and What Terraform Actually Creates
+
+This is important to understand before writing a single line of Terraform.
+
+**What IPAM means**
+
+IPAM (IP Address Management) is the process the platform networking team uses to track which IP ranges are already in use across all Azure networks in the organisation. When they provide a range — such as `10.162.7.0/24` — they are **reserving** it in their register to prevent another team from using the same IPs. They have not created anything in Azure. Creating the VNet with that range is your responsibility via Terraform.
+
+**What already exists vs what you create**
+
+```
+ALREADY EXISTS — Platform team owns, do not recreate
+─────────────────────────────────────────────────────
+Hub VNet
+  ├── Azure Firewall / NVA
+  ├── ExpressRoute / VPN Gateway
+  ├── Central Private DNS Zones
+  └── Management and monitoring resources
+
+YOU CREATE — via Terraform in flow-landing-zone repo
+─────────────────────────────────────────────────────
+Spoke VNet  (10.162.7.0/24  — IPAM allocated range)
+  ├── snet-apim-flow-nonprod-gwc
+  ├── snet-app-flow-nonprod-gwc
+  ├── snet-pe-flow-nonprod-gwc
+  ├── snet-runner-flow-nonprod-gwc
+  └── snet-data-flow-nonprod-gwc
+  └── VNet Peering request → Hub  (you create this side only)
+                                   Platform team accepts their side
+```
+
+Platform resources are never recreated by Terraform. They are referenced as **read-only data sources** — Terraform reads their IDs and names but does not manage them.
+
+**Where the spoke VNet lives**
+
+The spoke VNet sits in a dedicated network resource group, separate from application resource groups:
+
+```
+flow-nonprod subscription
+│
+├── rg-flow-network-gwc     ← Spoke VNet, subnets, NSGs, UDRs
+│                              (shared across DEV, SIT, UAT)
+│
+├── rg-flow-dev-gwc         ← DEV application resources
+├── rg-flow-sit-gwc         ← SIT application resources
+└── rg-flow-uat-gwc         ← UAT application resources
+```
+
+The network resource group is kept separate because the VNet is shared across all three non-prod environments and has different access control requirements from application resources.
+
+**The peering handshake — a manual step**
+
+VNet peering requires both sides to accept. Terraform creates the peering request from the spoke side. The platform team must then accept it on the hub side — this is a manual action they perform, not something Terraform can do on your behalf. Factor this into your Phase 2 timeline — raise the peering request as soon as the spoke VNet is deployed, and allow 1–2 business days for the platform team to accept.
+
+Until the peering is accepted, the spoke has no connectivity to the hub firewall, DNS zones, or ExpressRoute. No private endpoint DNS resolution will work until this handshake is complete.
 
 ---
 
@@ -60,7 +165,7 @@ environments/prod/main.tf ← calls the same module with prod values
 
 ### Step 1 — Create the repository
 
-In the TOMRA GitHub organisation:
+In your GitHub organisation:
 
 ```
 Repository name:  flow-landing-zone
@@ -76,7 +181,7 @@ The `.gitignore` template for Terraform excludes `.terraform/` directories, `*.t
 Go to **Settings → Branches → Add rule** for branch name pattern `main`:
 
 - [x] Require a pull request before merging
-- [x] Require approvals: **1** 
+- [x] Require approvals: **1** (senior reviewer from the project team)
 - [x] Require status checks to pass before merging — add: `validate`
 - [x] Require branches to be up to date before merging
 - [x] Do not allow bypassing the above settings
@@ -88,9 +193,9 @@ Go to **Settings → Environments** and create four environments:
 | Environment Name | Protection Rules |
 |-----------------|-----------------|
 | `dev` | None (auto-deploys on merge to main) |
-| `sit` | Required reviewer: TOMRA QA lead |
-| `uat` | Required reviewer: TOMRA Integration Architect |
-| `prod` | Required reviewer: TOMRA Platform Admin; wait timer: 5 minutes |
+| `sit` | Required reviewer: QA lead |
+| `uat` | Required reviewer: Integration Architect |
+| `prod` | Required reviewer: Platform Admin; wait timer: 5 minutes |
 
 ### Step 4 — GitHub Secrets per environment
 
@@ -99,7 +204,7 @@ For each environment, add these secrets under **Settings → Environments → [e
 | Secret Name | Value | Notes |
 |------------|-------|-------|
 | `AZURE_CLIENT_ID` | App Registration client ID | From Step 5 below |
-| `AZURE_TENANT_ID` | TOMRA Entra ID tenant ID | Same for all envs |
+| `AZURE_TENANT_ID` | Entra ID tenant ID | Same for all envs |
 | `AZURE_SUBSCRIPTION_ID` | Subscription ID for that env | Different per env |
 
 > These are not passwords — they are identifiers. The actual authentication happens via OIDC (no password ever stored in GitHub).
@@ -113,20 +218,24 @@ Do this once per environment in Azure Entra ID. For each environment:
 3. After creation, go to **Certificates & secrets → Federated credentials → Add credential**
 4. Scenario: **GitHub Actions deploying Azure resources**
 5. Fill in:
-   - Organisation: `TOMRA-Group`
+   - Organisation: `your-github-org`
    - Repository: `flow-landing-zone`
    - Entity: **Environment**
    - GitHub environment name: `dev`
 6. Save. Copy the **Application (client) ID** — this is `AZURE_CLIENT_ID` for the dev environment secret.
 
-Then assign the App Registration as **Contributor** on the `flow-dev` subscription:
+Then assign the App Registration as **Contributor** on the correct subscription:
 ```
-Azure Portal → Subscriptions → flow-dev → Access control (IAM) → Add role assignment
+Azure Portal → Subscriptions → flow-nonprod → Access control (IAM) → Add role assignment
 Role: Contributor
-Member: sp-flow-github-dev
+Member: sp-flow-github-dev   (and sp-flow-github-sit, sp-flow-github-uat)
+
+Azure Portal → Subscriptions → flow-prod → Access control (IAM) → Add role assignment
+Role: Contributor
+Member: sp-flow-github-prod
 ```
 
-Repeat for sit, uat, prod with their respective subscriptions.
+> Note: DEV, SIT, and UAT pipeline identities all target the `flow-nonprod` subscription. PROD targets `flow-prod`. Each identity still has its own OIDC credential scoped to its GitHub Environment, so a DEV pipeline run cannot act as a PROD identity even though they share the same subscription boundary on non-prod.
 
 ---
 
@@ -137,32 +246,67 @@ Repeat for sit, uat, prod with their respective subscriptions.
 ```
 flow-landing-zone/
 │
-├── modules/                          # Reusable modules — written once
-│   ├── api-management/
-│   ├── logic-apps/
-│   ├── service-bus/
-│   ├── azure-function/
-│   ├── event-grid/
-│   ├── key-vault/
-│   ├── sql-database/
-│   └── cosmos-db/
+├── modules/                          # Reusable building blocks — written once
+│   ├── api-management/               # APIM instance
+│   ├── logic-app-workflow/           # Single Logic App Standard workflow
+│   ├── function-app/                 # Single Function App
+│   ├── service-bus-namespace/        # Service Bus namespace
+│   ├── service-bus-queue/            # Queue on an existing namespace
+│   ├── event-grid/                   # Event Grid domain or topic
+│   ├── key-vault/                    # Key Vault instance
+│   ├── sql-database/                 # Azure SQL
+│   └── cosmos-db/                    # CosmosDB account
 │
-├── shared-foundation/                # Spoke networking — deploys first
-│   ├── main.tf
-│   ├── variables.tf
-│   ├── outputs.tf
-│   └── versions.tf
+├── shared-foundation/                # LAYER 1 — Spoke VNet, subnets, NSGs
+│   ├── nonprod/                      # One deployment covers DEV/SIT/UAT
+│   │   ├── main.tf
+│   │   ├── variables.tf
+│   │   ├── outputs.tf
+│   │   ├── terraform.tfvars
+│   │   ├── backend.tf
+│   │   └── versions.tf
+│   └── prod/                         # Separate deployment for PROD
+│       └── ...
 │
-├── environments/
-│   ├── dev/
-│   │   ├── main.tf                   # Calls modules with dev values
-│   │   ├── variables.tf              # Variable declarations
-│   │   ├── terraform.tfvars          # Actual dev values (not secret)
-│   │   ├── backend.tf                # Points to dev state file
-│   │   └── versions.tf               # Terraform + provider versions
-│   ├── sit/                          # Same structure as dev
-│   ├── uat/                          # Same structure as dev
-│   └── prod/                         # Same structure as dev
+├── platform/                         # LAYER 2 — Shared AIS services
+│   ├── nonprod/                      # APIM, Key Vault, SB namespace — shared by all integrations
+│   │   ├── main.tf
+│   │   ├── variables.tf
+│   │   ├── outputs.tf                # Exposes APIM ID, KV ID, SB namespace for Layer 3
+│   │   ├── terraform.tfvars
+│   │   ├── backend.tf
+│   │   └── versions.tf
+│   └── prod/
+│       └── ...
+│
+├── integrations/                     # LAYER 3 — One folder per integration
+│   ├── _template/                    # Copy this to add a new integration
+│   │   ├── nonprod/
+│   │   │   ├── main.tf               # Declare only what THIS integration needs
+│   │   │   ├── variables.tf
+│   │   │   ├── terraform.tfvars
+│   │   │   ├── backend.tf
+│   │   │   └── versions.tf
+│   │   └── prod/
+│   │       └── ...
+│   │
+│   ├── feedstock-ingest/             # Integration 1: Scale → ERP
+│   │   ├── nonprod/                  # Uses: Logic App + 2 SB queues
+│   │   └── prod/
+│   │
+│   ├── production-batch/             # Integration 2: Pro Digit → ERP
+│   │   ├── nonprod/                  # Uses: Logic App + Function App + 1 SB queue
+│   │   └── prod/
+│   │
+│   ├── compliance-check/             # Integration 3: Sanctions screening
+│   │   ├── nonprod/                  # Uses: Function App only
+│   │   └── prod/
+│   │
+│   ├── maintmaster-costs/            # Integration 4: Maintenance → ERP
+│   │   ├── nonprod/                  # Uses: Logic App + CosmosDB
+│   │   └── prod/
+│   │
+│   └── [future-integration]/         # Add new folder here — no other layer changes needed
 │
 ├── policies/                         # Custom Azure Policy definitions
 │   └── enforce-tags.json
@@ -170,21 +314,27 @@ flow-landing-zone/
 └── .github/
     └── workflows/
         ├── pr-validate.yml           # Runs on every pull request
-        ├── deploy-dev.yml            # Runs on merge to main
-        ├── deploy-sit.yml            # Runs on release/sit-* tag
-        ├── deploy-uat.yml            # Runs on release/uat-* tag
-        └── deploy-prod.yml           # Runs on release/prod-* tag
+        ├── foundation-nonprod.yml    # Layer 1 — non-prod deploy
+        ├── foundation-prod.yml       # Layer 1 — prod deploy
+        ├── platform-nonprod.yml      # Layer 2 — non-prod deploy
+        ├── platform-prod.yml         # Layer 2 — prod deploy
+        └── integration-deploy.yml    # Layer 3 — reusable, called per integration
 ```
+
+**Key rule:** Each layer has its own pipeline and its own state file. Layer 3 integrations are deployed independently — deploying `feedstock-ingest` never touches `compliance-check`.
 
 ---
 
-### 3.1 versions.tf (used in every environment folder — copy this file identically)
+### 3.1 versions.tf (identical copy in every layer folder)
 
 This pins the Terraform and provider versions so all developers and the pipeline use exactly the same version. Without this, someone on a newer Terraform version could generate a plan that others cannot apply.
 
+Place this file in every deployable folder: `shared-foundation/nonprod/`, `shared-foundation/prod/`, `platform/nonprod/`, `platform/prod/`, and every `integrations/<name>/nonprod/` and `integrations/<name>/prod/`.
+
 ```hcl
-# environments/dev/versions.tf
-# (identical copy in sit/, uat/, prod/)
+# shared-foundation/nonprod/versions.tf
+# Identical copy in: platform/nonprod/, platform/prod/,
+#                    integrations/<name>/nonprod/, integrations/<name>/prod/
 
 terraform {
   required_version = ">= 1.8, < 2.0"
@@ -216,63 +366,86 @@ provider "azurerm" {
 }
 ```
 
-> The `connectivity` provider alias is needed so the environment module can read platform resources (hub VNet, Private DNS Zones) that live in a different subscription.
+> The `connectivity` provider alias is needed so Layer 1 can read hub VNet details that live in a different subscription. Layers 2 and 3 read everything they need from `terraform_remote_state` and do not require this alias.
 
 ---
 
-### 3.2 backend.tf (one per environment — values differ)
+### 3.2 backend.tf (one per layer deployment — key differs per layer)
 
-This tells Terraform where to store the state file for this environment.
+This tells Terraform where to store the state file. Every layer has its own state file, identified by a unique `key`. The storage account and container are shared across all layers.
 
 ```hcl
-# environments/dev/backend.tf
+# shared-foundation/nonprod/backend.tf
 
 terraform {
   backend "azurerm" {
-    resource_group_name  = "rg-flow-tfstate-dev-gwc"
-    storage_account_name = "stflowdevtfstate001"
+    resource_group_name  = "rg-flow-tfstate-gwc"
+    storage_account_name = "stflowtfstate001"
     container_name       = "tfstate"
-    key                  = "flow-dev/terraform.tfstate"
+    key                  = "foundation/nonprod/terraform.tfstate"
   }
 }
 ```
 
 ```hcl
-# environments/prod/backend.tf  (same pattern, different values)
+# platform/nonprod/backend.tf
+
+terraform {
+  backend "azurerm" {
+    resource_group_name  = "rg-flow-tfstate-gwc"
+    storage_account_name = "stflowtfstate001"
+    container_name       = "tfstate"
+    key                  = "platform/nonprod/terraform.tfstate"
+  }
+}
+```
+
+```hcl
+# integrations/feedstock-ingest/nonprod/backend.tf
+# (each integration gets its own unique key)
+
+terraform {
+  backend "azurerm" {
+    resource_group_name  = "rg-flow-tfstate-gwc"
+    storage_account_name = "stflowtfstate001"
+    container_name       = "tfstate"
+    key                  = "integrations/feedstock-ingest/nonprod/terraform.tfstate"
+  }
+}
+```
+
+```hcl
+# platform/prod/backend.tf  (prod uses a separate storage account in flow-prod subscription)
 
 terraform {
   backend "azurerm" {
     resource_group_name  = "rg-flow-tfstate-prod-gwc"
-    storage_account_name = "stflowprodtfstate001"
+    storage_account_name = "stflowtfstateprod001"
     container_name       = "tfstate"
-    key                  = "flow-prod/terraform.tfstate"
+    key                  = "platform/prod/terraform.tfstate"
   }
 }
 ```
 
-> These storage accounts must exist **before** you run any Terraform. They are created manually once by the platform team (or by a separate bootstrap script — see Part 5).
+> The state storage account must exist **before** you run any Terraform. It is created manually once (see Part 5 Step 0). The `key` is the only value that changes between layers — the storage account and container are reused by all layers in the same subscription.
 
 ---
 
-### 3.3 variables.tf (environment level — declarations only)
+### 3.3 variables.tf (each layer declares only what it needs)
+
+Each layer has its own `variables.tf` — they are not shared. Layer 1 needs hub VNet details and subnet prefixes. Layer 2 needs the Log Analytics workspace ID. Layer 3 inherits everything it needs from Layer 2 state and only declares integration-specific settings.
 
 ```hcl
-# environments/dev/variables.tf
-
-variable "environment" {
-  description = "Environment name: dev, sit, uat, prod"
-  type        = string
-}
+# shared-foundation/nonprod/variables.tf  — Layer 1 variables
 
 variable "location" {
   description = "Azure region for all resources"
   type        = string
 }
 
-variable "project" {
-  description = "Project name — used in resource naming"
+variable "address_space" {
+  description = "IPAM-allocated VNet address space (e.g. 10.162.7.0/24)"
   type        = string
-  default     = "flow"
 }
 
 variable "connectivity_subscription_id" {
@@ -290,18 +463,49 @@ variable "hub_vnet_resource_group" {
   type        = string
 }
 
+variable "subnet_apim_prefix"   { type = string }
+variable "subnet_app_prefix"    { type = string }
+variable "subnet_pe_prefix"     { type = string }
+variable "subnet_runner_prefix" { type = string }
+variable "subnet_data_prefix"   { type = string }
+
+variable "tags" {
+  description = "Common tags applied to all resources"
+  type        = map(string)
+}
+```
+
+```hcl
+# platform/nonprod/variables.tf  — Layer 2 variables
+# No hub VNet variables here — Layer 2 reads subnet IDs from Layer 1 state.
+
+variable "location" {
+  description = "Azure region for all resources"
+  type        = string
+}
+
 variable "log_analytics_workspace_id" {
-  description = "Resource ID of the central Log Analytics workspace (platform team provides this)"
+  description = "Resource ID of the central Log Analytics workspace"
   type        = string
 }
 
-variable "apim_sku" {
-  description = "APIM SKU: Developer (non-prod), Premium (prod)"
+variable "tags" {
+  description = "Common tags applied to all resources"
+  type        = map(string)
+}
+```
+
+```hcl
+# integrations/_template/nonprod/variables.tf  — Layer 3 variables
+# Minimal — platform resource IDs come from terraform_remote_state, not variables.
+
+variable "environment" {
+  description = "Environment name: dev, sit, uat"
   type        = string
 }
 
-variable "service_bus_sku" {
-  description = "Service Bus SKU: Standard (non-prod), Premium (prod)"
+variable "location" {
+  description = "Azure region"
   type        = string
 }
 
@@ -313,59 +517,88 @@ variable "tags" {
 
 ---
 
-### 3.4 terraform.tfvars (environment level — actual values)
+### 3.4 terraform.tfvars (one per layer, matching that layer's variables.tf)
 
 ```hcl
-# environments/dev/terraform.tfvars
+# shared-foundation/nonprod/terraform.tfvars  — Layer 1
+
+location      = "germanywestcentral"
+address_space = "10.162.7.0/24"   # IPAM-allocated range
+
+connectivity_subscription_id = "TODO: platform connectivity subscription ID"
+
+# The hub VNet is shared platform infrastructure — there is ONE hub for the whole organisation.
+# Both the nonprod spoke and the prod spoke peer into this same hub.
+# The "prod" in the hub name is the hub's own classification, not your spoke's environment.
+hub_vnet_name           = "vnet-hub-prod-gwc"
+hub_vnet_resource_group = "rg-connectivity-prod-gwc"
+
+# Subnet prefixes carved from the /24 (see §5 of the design document)
+subnet_apim_prefix   = "10.162.7.0/27"    # 32 addresses — APIM
+subnet_app_prefix    = "10.162.7.32/26"   # 64 addresses — Logic Apps, Functions
+subnet_pe_prefix     = "10.162.7.96/26"   # 64 addresses — all private endpoints
+subnet_runner_prefix = "10.162.7.160/27"  # 32 addresses — GitHub Actions runner
+subnet_data_prefix   = "10.162.7.192/27"  # 32 addresses — SQL, CosmosDB endpoints
+
+tags = {
+  project             = "flow"
+  workload            = "foundation"
+  managed-by          = "terraform"
+  data-classification = "internal"
+}
+```
+
+```hcl
+# platform/nonprod/terraform.tfvars  — Layer 2
+
+location                   = "germanywestcentral"
+log_analytics_workspace_id = "TODO: /subscriptions/.../workspaces/law-platform-gwc"
+
+tags = {
+  project             = "flow"
+  workload            = "platform"
+  owner               = "your-team@organisation.com"
+  cost-centre         = "your-cost-centre-code"
+  managed-by          = "terraform"
+  data-classification = "internal"
+}
+```
+
+```hcl
+# platform/prod/terraform.tfvars  — Layer 2 PROD (key differences from nonprod)
+# APIM and Service Bus SKU upgrade is done in main.tf directly (hardcoded per environment folder),
+# not via a variable — this avoids accidental SKU downgrade from a wrong tfvars value.
+
+location                   = "germanywestcentral"
+log_analytics_workspace_id = "TODO: /subscriptions/.../workspaces/law-platform-gwc"
+
+tags = {
+  project             = "flow"
+  workload            = "platform"
+  environment         = "prod"
+  owner               = "your-team@organisation.com"
+  cost-centre         = "your-cost-centre-code"
+  managed-by          = "terraform"
+  data-classification = "internal"
+}
+```
+
+```hcl
+# integrations/feedstock-ingest/nonprod/terraform.dev.tfvars  — Layer 3 (DEV)
 
 environment = "dev"
 location    = "germanywestcentral"
-project     = "flow"
-
-connectivity_subscription_id = "TODO: platform connectivity subscription ID"
-hub_vnet_name                = "vnet-hub-prod-gwc"
-hub_vnet_resource_group      = "rg-connectivity-prod-gwc"
-log_analytics_workspace_id   = "TODO: /subscriptions/.../workspaces/law-tomra-platform"
-
-apim_sku        = "Developer"
-service_bus_sku = "Standard"
 
 tags = {
   project             = "flow"
+  workload            = "feedstock-ingest"
   environment         = "dev"
-  workload            = "platform"
-  owner               = "groupit@tomra.com"
-  cost-centre         = "CC-GROUPIT-001"
-  data-classification = "internal"
   managed-by          = "terraform"
+  data-classification = "internal"
 }
 ```
 
-```hcl
-# environments/prod/terraform.tfvars  (key differences highlighted)
-
-environment = "prod"
-location    = "germanywestcentral"
-project     = "flow"
-
-connectivity_subscription_id = "TODO: platform connectivity subscription ID"
-hub_vnet_name                = "vnet-hub-prod-gwc"
-hub_vnet_resource_group      = "rg-connectivity-prod-gwc"
-log_analytics_workspace_id   = "TODO: /subscriptions/.../workspaces/law-tomra-platform"
-
-apim_sku        = "Premium"      # ← upgraded for prod
-service_bus_sku = "Premium"      # ← upgraded for prod
-
-tags = {
-  project             = "flow"
-  environment         = "prod"
-  workload            = "platform"
-  owner               = "groupit@tomra.com"
-  cost-centre         = "CC-GROUPIT-001"
-  data-classification = "internal"
-  managed-by          = "terraform"
-}
-```
+> For Layer 3, each integration has three tfvars files: `terraform.dev.tfvars`, `terraform.sit.tfvars`, `terraform.uat.tfvars`. The CI/CD workflow passes the correct one using `-var-file=terraform.${{ inputs.environment }}.tfvars`.
 
 ---
 
@@ -730,15 +963,14 @@ output "endpoint"       { value = azurerm_servicebus_namespace.this.endpoint }
 
 ---
 
-### 3.8 environments/dev/main.tf — Calling the modules
+### 3.8 Layer 1 — shared-foundation/nonprod/main.tf
 
-This is the root module for the DEV environment. It calls all the modules and wires their outputs together.
+Layer 1 creates the spoke VNet and subnets. It runs once for non-prod (shared across DEV, SIT, UAT) and once for prod. It does not deploy APIM, Key Vault, or any integration resources.
 
 ```hcl
-# environments/dev/main.tf
-
-# ── Read platform resources (hub VNet, DNS, Log Analytics) via data sources ──
-# These already exist in the platform subscriptions — we read them, never recreate them.
+# shared-foundation/nonprod/main.tf
+# Layer 1 — spoke VNet, subnets, NSGs, VNet peering to hub.
+# Deploy once; shared across DEV, SIT, and UAT.
 
 data "azurerm_virtual_network" "hub" {
   provider            = azurerm.connectivity
@@ -746,123 +978,247 @@ data "azurerm_virtual_network" "hub" {
   resource_group_name = var.hub_vnet_resource_group
 }
 
-# ── Local naming helper ───────────────────────────────────────────────────────
+resource "azurerm_resource_group" "network" {
+  name     = "rg-flow-network-gwc"
+  location = var.location
+  tags     = var.tags
+}
+
+module "spoke_network" {
+  source = "../../modules/spoke-network"
+
+  resource_group_name = azurerm_resource_group.network.name
+  location            = var.location
+  vnet_name           = "vnet-flow-nonprod-gwc"
+  address_space       = var.address_space   # 10.162.7.0/24 from IPAM
+
+  subnets = {
+    apim   = { prefix = var.subnet_apim_prefix   }   # /27 — APIM instance
+    app    = { prefix = var.subnet_app_prefix    }   # /26 — Logic Apps, Functions
+    pe     = { prefix = var.subnet_pe_prefix     }   # /26 — all private endpoints
+    runner = { prefix = var.subnet_runner_prefix }   # /27 — GitHub Actions runner
+    data   = { prefix = var.subnet_data_prefix   }   # /27 — SQL, CosmosDB endpoints
+  }
+
+  hub_vnet_id = data.azurerm_virtual_network.hub.id
+  tags        = var.tags
+}
+```
+
+```hcl
+# shared-foundation/nonprod/outputs.tf
+# Subnet IDs are read by Layer 2 (platform) via terraform_remote_state.
+
+output "subnet_apim_id"   { value = module.spoke_network.subnet_ids["apim"] }
+output "subnet_app_id"    { value = module.spoke_network.subnet_ids["app"] }
+output "subnet_pe_id"     { value = module.spoke_network.subnet_ids["pe"] }
+output "subnet_runner_id" { value = module.spoke_network.subnet_ids["runner"] }
+output "subnet_data_id"   { value = module.spoke_network.subnet_ids["data"] }
+output "vnet_id"          { value = module.spoke_network.vnet_id }
+```
+
+---
+
+### 3.9 Layer 2 — platform/nonprod/main.tf
+
+Layer 2 reads Layer 1 state to get subnet IDs, then creates the shared platform services. Every integration in Layer 3 will share these resources — they are never recreated per integration.
+
+**Important:** Queues are NOT declared here. Each integration declares its own queues in Layer 3. The Service Bus namespace is shared; the queue resources belong to their respective integration layer.
+
+```hcl
+# platform/nonprod/main.tf
+# Layer 2 — shared AIS services: APIM, Key Vault, Service Bus namespace.
+# All integrations share these resources — deploy once, read by all Layer 3 stacks.
+
+# ── Read Layer 1 state to get subnet IDs ─────────────────────────────────────
+data "terraform_remote_state" "foundation" {
+  backend = "azurerm"
+  config = {
+    resource_group_name  = "rg-flow-tfstate-gwc"
+    storage_account_name = "stflowtfstate001"
+    container_name       = "tfstate"
+    key                  = "foundation/nonprod/terraform.tfstate"
+  }
+}
+
 locals {
-  prefix = "${var.project}-${var.environment}"
-  region = "gwc"
+  subnet_apim_id = data.terraform_remote_state.foundation.outputs.subnet_apim_id
+  subnet_pe_id   = data.terraform_remote_state.foundation.outputs.subnet_pe_id
 }
 
-# ── Step 1: Spoke networking (must deploy before all other modules) ────────────
-module "foundation" {
-  source = "../../shared-foundation"
-
-  environment   = var.environment
-  location      = var.location
-  project       = var.project
-  address_space = "10.10.0.0/22"   # TODO: replace with IPAM-allocated range
-  hub_vnet_id   = data.azurerm_virtual_network.hub.id
-  tags          = var.tags
+resource "azurerm_resource_group" "platform" {
+  name     = "rg-flow-platform-gwc"
+  location = var.location
+  tags     = var.tags
 }
 
-# ── Step 2: Key Vault ─────────────────────────────────────────────────────────
+# ── Key Vault — stores secrets for all integrations ───────────────────────────
 module "key_vault" {
   source = "../../modules/key-vault"
 
-  name                       = "kv-${local.prefix}-001"
-  resource_group_name        = module.foundation.resource_group_name
+  name                       = "kv-flow-platform-001"
+  resource_group_name        = azurerm_resource_group.platform.name
   location                   = var.location
-  subnet_pe_id               = module.foundation.subnet_private_endpoints_id
+  subnet_pe_id               = local.subnet_pe_id
   log_analytics_workspace_id = var.log_analytics_workspace_id
-  purge_protection_enabled   = false   # true only in prod
+  purge_protection_enabled   = false   # true in prod
   tags                       = var.tags
-
-  depends_on = [module.foundation]
 }
 
-# ── Step 3: Service Bus ───────────────────────────────────────────────────────
+# ── Service Bus namespace — queues added per integration in Layer 3 ───────────
 module "service_bus" {
   source = "../../modules/service-bus"
 
-  name                       = "sb-${local.prefix}-${local.region}"
-  resource_group_name        = module.foundation.resource_group_name
+  name                       = "sb-flow-nonprod-gwc"
+  resource_group_name        = azurerm_resource_group.platform.name
   location                   = var.location
-  sku                        = var.service_bus_sku
-  subnet_pe_id               = module.foundation.subnet_private_endpoints_id
+  sku                        = "Standard"   # Premium in prod (required for private endpoint)
+  subnet_pe_id               = local.subnet_pe_id
   log_analytics_workspace_id = var.log_analytics_workspace_id
   tags                       = var.tags
-
-  queues = {
-    "feedstock-delivery-inbound" = {
-      max_size_megabytes                   = 1024
-      default_message_ttl                  = "P14D"    # 14 days
-      dead_lettering_on_message_expiration = true
-    }
-    "production-batch-events" = {
-      max_size_megabytes                   = 1024
-      default_message_ttl                  = "P7D"
-      dead_lettering_on_message_expiration = true
-    }
-    "erp-commands-outbound" = {
-      max_size_megabytes                   = 1024
-      default_message_ttl                  = "P7D"
-      dead_lettering_on_message_expiration = true
-    }
-  }
-
-  depends_on = [module.foundation]
+  queues                     = {}   # Queues declared in integrations/ layer, not here
 }
 
-# ── Step 4: APIM ──────────────────────────────────────────────────────────────
+# ── APIM — shared gateway for all integrations ────────────────────────────────
 module "apim" {
   source = "../../modules/api-management"
 
-  name                       = "apim-${local.prefix}-${local.region}"
-  resource_group_name        = module.foundation.resource_group_name
+  name                       = "apim-flow-nonprod-gwc"
+  resource_group_name        = azurerm_resource_group.platform.name
   location                   = var.location
-  sku_name                   = "${var.apim_sku}_1"   # e.g. "Developer_1" or "Premium_1"
-  subnet_apim_id             = module.foundation.subnet_apim_id
+  sku_name                   = "Developer_1"   # Premium_1 in prod
+  subnet_apim_id             = local.subnet_apim_id
   key_vault_id               = module.key_vault.key_vault_id
   log_analytics_workspace_id = var.log_analytics_workspace_id
-  publisher_name             = "TOMRA Group IT"
-  publisher_email            = "groupit@tomra.com"
+  publisher_name             = "Group IT"
+  publisher_email            = "your-team@organisation.com"
   tags                       = var.tags
 
-  depends_on = [module.foundation, module.key_vault]
+  depends_on = [module.key_vault]
 }
+```
 
-# ── Step 5: Logic Apps ────────────────────────────────────────────────────────
-module "logic_apps" {
-  source = "../../modules/logic-apps"
+---
 
-  resource_group_name        = module.foundation.resource_group_name
-  location                   = var.location
-  subnet_app_id              = module.foundation.subnet_app_id
-  key_vault_id               = module.key_vault.key_vault_id
-  service_bus_namespace      = module.service_bus.namespace_name
-  log_analytics_workspace_id = var.log_analytics_workspace_id
-  tags                       = var.tags
+### 3.10 Layer 2 — platform/nonprod/outputs.tf
 
-  # One Logic App per integration workload
-  logic_apps = {
-    "la-flow-${var.environment}-feedstock-ingest" = {
-      description = "Feedstock delivery ingest from Scale/Tamtron"
-      workload_tag = "feedstock"
-    }
-    "la-flow-${var.environment}-prodmatch" = {
-      description = "Production batch matching — Pro Digit to IFS"
-      workload_tag = "feedstock"
-    }
+These outputs are read by every integration in Layer 3 via `terraform_remote_state`. If you add a new shared resource to Layer 2 (e.g. an Event Grid domain), add its ID here so integrations can reference it.
+
+```hcl
+# platform/nonprod/outputs.tf
+
+output "apim_id"                     { value = module.apim.apim_id }
+output "apim_gateway_url"            { value = module.apim.gateway_url }
+output "key_vault_id"                { value = module.key_vault.key_vault_id }
+output "key_vault_uri"               { value = module.key_vault.key_vault_uri }
+output "service_bus_namespace_name"  { value = module.service_bus.namespace_name }
+output "service_bus_namespace_id"    { value = module.service_bus.namespace_id }
+output "resource_group_name"         { value = azurerm_resource_group.platform.name }
+output "subnet_app_id"               { value = data.terraform_remote_state.foundation.outputs.subnet_app_id }
+output "subnet_pe_id"                { value = data.terraform_remote_state.foundation.outputs.subnet_pe_id }
+output "log_analytics_workspace_id"  { value = var.log_analytics_workspace_id }
+```
+
+---
+
+### 3.11 Layer 3 — integrations/_template/nonprod/main.tf
+
+This is the starting point for every new integration. Copy the `_template/` folder, rename it, and edit only the resources the integration actually needs. Delete the rest.
+
+```hcl
+# integrations/_template/nonprod/main.tf
+# TEMPLATE — copy this folder to integrations/<integration-name>/
+# Read Layer 2 state for shared resource IDs. Declare only what THIS integration needs.
+
+# ── Read Layer 2 state ────────────────────────────────────────────────────────
+data "terraform_remote_state" "platform" {
+  backend = "azurerm"
+  config = {
+    resource_group_name  = "rg-flow-tfstate-gwc"
+    storage_account_name = "stflowtfstate001"
+    container_name       = "tfstate"
+    key                  = "platform/nonprod/terraform.tfstate"
   }
-
-  depends_on = [module.foundation, module.key_vault, module.service_bus]
 }
+
+locals {
+  # Use these locals throughout — avoids repeating the long data source path
+  apim_id             = data.terraform_remote_state.platform.outputs.apim_id
+  key_vault_id        = data.terraform_remote_state.platform.outputs.key_vault_id
+  key_vault_uri       = data.terraform_remote_state.platform.outputs.key_vault_uri
+  sb_namespace_name   = data.terraform_remote_state.platform.outputs.service_bus_namespace_name
+  sb_namespace_id     = data.terraform_remote_state.platform.outputs.service_bus_namespace_id
+  subnet_app_id       = data.terraform_remote_state.platform.outputs.subnet_app_id
+  subnet_pe_id        = data.terraform_remote_state.platform.outputs.subnet_pe_id
+  rg_name             = data.terraform_remote_state.platform.outputs.resource_group_name
+  log_analytics_ws_id = data.terraform_remote_state.platform.outputs.log_analytics_workspace_id
+}
+
+# ── Integration-specific resources ────────────────────────────────────────────
+# Keep what this integration needs. Remove what it does not.
+# NEVER redeclare APIM, Key Vault, or the SB namespace — those are Layer 2.
+
+# --- Service Bus queue(s) for this integration --------------------------------
+module "queue_inbound" {
+  source = "../../../modules/service-bus-queue"
+
+  name         = "REPLACE-integration-name-inbound"   # TODO: set queue name
+  namespace_id = local.sb_namespace_id
+
+  config = {
+    max_size_megabytes                   = 1024
+    default_message_ttl                  = "P14D"
+    dead_lettering_on_message_expiration = true
+  }
+}
+
+# --- Logic App for workflow orchestration ------------------------------------
+module "logic_app" {
+  source = "../../../modules/logic-app-workflow"
+
+  name                       = "la-flow-REPLACE-${var.environment}"   # TODO: set name
+  resource_group_name        = local.rg_name
+  location                   = var.location
+  subnet_app_id              = local.subnet_app_id
+  key_vault_id               = local.key_vault_id
+  service_bus_namespace      = local.sb_namespace_name
+  log_analytics_workspace_id = local.log_analytics_ws_id
+  tags                       = var.tags
+}
+
+# --- Function App (only if this integration needs custom compute) -------------
+# module "function_app" {
+#   source = "../../../modules/function-app"
+#   name   = "func-flow-REPLACE-${var.environment}"
+#   ...
+# }
+
+# --- CosmosDB (only if this integration needs its own document store) ---------
+# module "cosmos" {
+#   source = "../../../modules/cosmos-db"
+#   ...
+# }
 ```
 
 ---
 
 ## PART 4 — CI/CD PIPELINE (GitHub Actions)
 
+The three-layer architecture requires three distinct workflow types:
+
+| Workflow | Trigger | What it deploys |
+|----------|---------|----------------|
+| `pr-validate.yml` | Every pull request | Validates syntax and security for all changed layers |
+| `foundation-nonprod.yml` | Merge to main (if `shared-foundation/**` changed) | Layer 1: spoke VNet, subnets |
+| `platform-nonprod.yml` | Merge to main (if `platform/**` changed) | Layer 2: APIM, Key Vault, Service Bus namespace |
+| `integration-deploy.yml` | Reusable — called per integration | Layer 3: one integration's Logic Apps, queues, Functions |
+| `foundation-prod.yml` / `platform-prod.yml` | Git tag `release/prod-*` | PROD equivalent of Layers 1 & 2, with manual approval |
+
+---
+
 ### 4.1 PR Validation workflow (runs on every pull request)
+
+The validate job runs `terraform fmt` and `terraform validate` across all three layers, then `tfsec` for security findings. It uses `-backend=false` so no state connection is needed.
 
 ```yaml
 # .github/workflows/pr-validate.yml
@@ -875,15 +1231,12 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write    # to post plan comment on PR
+  pull-requests: write
 
 jobs:
   validate:
-    name: Validate Terraform
+    name: Validate All Layers
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: environments/dev   # validate against dev as representative
 
     steps:
       - name: Checkout
@@ -894,14 +1247,20 @@ jobs:
         with:
           terraform_version: "1.8.5"
 
-      - name: Terraform Format Check
-        run: terraform fmt -check -recursive ../../
+      - name: Terraform Format Check (entire repo)
+        run: terraform fmt -check -recursive .
 
-      - name: Terraform Init
-        run: terraform init -backend=false   # no state needed for validation
+      - name: Validate — Layer 1 (foundation)
+        working-directory: shared-foundation/nonprod
+        run: |
+          terraform init -backend=false
+          terraform validate
 
-      - name: Terraform Validate
-        run: terraform validate
+      - name: Validate — Layer 2 (platform)
+        working-directory: platform/nonprod
+        run: |
+          terraform init -backend=false
+          terraform validate
 
       - name: Run tflint
         uses: terraform-linters/setup-tflint@v4
@@ -918,53 +1277,187 @@ jobs:
 
 ---
 
-### 4.2 DEV deploy workflow (runs on merge to main)
+### 4.2 Layer 1 deploy — foundation-nonprod.yml
+
+Deploys the spoke VNet and subnets. Triggers only when files under `shared-foundation/` change — not on every merge, so routine integration PRs do not re-run the network layer.
 
 ```yaml
-# .github/workflows/deploy-dev.yml
+# .github/workflows/foundation-nonprod.yml
 
-name: Deploy DEV
+name: Deploy Foundation (Non-Prod)
 
 on:
   push:
     branches: [main]
+    paths:
+      - 'shared-foundation/**'
+      - 'modules/spoke-network/**'
 
 permissions:
   contents: read
-  id-token: write    # required for OIDC
+  id-token: write
 
 jobs:
-  deploy-dev:
-    name: Deploy to DEV
+  deploy-foundation:
+    name: Deploy Layer 1 — Non-Prod
     runs-on: ubuntu-latest
-    environment: dev    # links to GitHub Environment "dev" → uses dev secrets
+    environment: nonprod    # uses shared nonprod secrets (one subscription)
     defaults:
       run:
-        working-directory: environments/dev
+        working-directory: shared-foundation/nonprod
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Azure Login (OIDC — no password)
-        uses: azure/login@v2
+      - uses: azure/login@v2
         with:
           client-id:       ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Setup Terraform
-        uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: "1.8.5"
 
       - name: Terraform Init
+        run: terraform init -input=false
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Plan & Apply
         run: |
-          terraform init \
-            -backend-config="resource_group_name=rg-flow-tfstate-dev-gwc" \
-            -backend-config="storage_account_name=stflowdevtfstate001" \
-            -backend-config="container_name=tfstate" \
-            -backend-config="key=flow-dev/terraform.tfstate"
+          terraform plan -out=tfplan -input=false -var-file=terraform.tfvars
+          terraform apply -auto-approve tfplan
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+```
+
+---
+
+### 4.3 Layer 2 deploy — platform-nonprod.yml
+
+Same pattern as 4.2, but scoped to `platform/**` path changes. Layer 2 runs **after** Layer 1 (foundation must already exist and its state must be readable).
+
+```yaml
+# .github/workflows/platform-nonprod.yml
+
+name: Deploy Platform (Non-Prod)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'platform/**'
+      - 'modules/api-management/**'
+      - 'modules/key-vault/**'
+      - 'modules/service-bus/**'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy-platform:
+    name: Deploy Layer 2 — Non-Prod
+    runs-on: ubuntu-latest
+    environment: nonprod
+    defaults:
+      run:
+        working-directory: platform/nonprod
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.5"
+
+      - name: Terraform Init
+        run: terraform init -input=false
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Terraform Plan & Apply
+        run: |
+          terraform plan -out=tfplan -input=false -var-file=terraform.tfvars
+          terraform apply -auto-approve tfplan
+        env:
+          ARM_USE_OIDC: true
+          ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID:       ${{ secrets.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+```
+
+---
+
+### 4.4 Layer 3 deploy — integration-deploy.yml (reusable)
+
+This is a **reusable workflow** (using `workflow_call`). Each integration calls it; you do not write a new workflow per integration. Parameters: `integration_name` (folder name under `integrations/`) and `environment` (dev, sit, uat, prod).
+
+```yaml
+# .github/workflows/integration-deploy.yml
+# Reusable — called by other workflows, not triggered directly.
+
+name: Deploy Integration (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      integration_name:
+        description: "Folder name under integrations/ (e.g. feedstock-ingest)"
+        required: true
+        type: string
+      environment:
+        description: "Target environment: dev, sit, uat, prod"
+        required: true
+        type: string
+      layer_path:
+        description: "nonprod or prod"
+        required: true
+        type: string
+        default: nonprod
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.integration_name }} to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: integrations/${{ inputs.integration_name }}/${{ inputs.layer_path }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id:       ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id:       ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.8.5"
+
+      - name: Terraform Init
+        run: terraform init -input=false
         env:
           ARM_USE_OIDC: true
           ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
@@ -973,7 +1466,7 @@ jobs:
 
       - name: Terraform Plan
         id: plan
-        run: terraform plan -out=tfplan -input=false -var-file=terraform.tfvars
+        run: terraform plan -out=tfplan -input=false -var-file=terraform.${{ inputs.environment }}.tfvars
         env:
           ARM_USE_OIDC: true
           ARM_CLIENT_ID:       ${{ secrets.AZURE_CLIENT_ID }}
@@ -989,9 +1482,46 @@ jobs:
           ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 ```
 
+**How to call it from a per-integration trigger workflow:**
+
+```yaml
+# .github/workflows/deploy-feedstock-ingest.yml
+# Triggers on merge to main when feedstock-ingest files change.
+
+name: Deploy feedstock-ingest
+
+on:
+  push:
+    branches: [main]
+    paths: ['integrations/feedstock-ingest/**']
+  push:
+    tags: ['release/sit-*', 'release/uat-*', 'release/prod-*']
+
+jobs:
+  deploy-dev:
+    uses: ./.github/workflows/integration-deploy.yml
+    with:
+      integration_name: feedstock-ingest
+      environment: dev
+      layer_path: nonprod
+    secrets: inherit
+
+  deploy-sit:
+    needs: deploy-dev
+    if: startsWith(github.ref, 'refs/tags/release/sit-')
+    uses: ./.github/workflows/integration-deploy.yml
+    with:
+      integration_name: feedstock-ingest
+      environment: sit
+      layer_path: nonprod
+    secrets: inherit
+```
+
+> Each integration has one trigger workflow that calls the reusable workflow for each environment. The reusable workflow handles authentication and Terraform execution — you only change the `integration_name`.
+
 ---
 
-### 4.3 PROD deploy workflow (manual approval gate)
+### 4.5 PROD deploy workflow (manual approval gate)
 
 ```yaml
 # .github/workflows/deploy-prod.yml
@@ -1011,10 +1541,10 @@ jobs:
   plan-prod:
     name: Plan PROD (no apply yet)
     runs-on: ubuntu-latest
-    environment: prod    # protection rule fires here — TOMRA platform admin must approve
+    environment: prod    # GitHub pauses here — platform admin must approve before apply
     defaults:
       run:
-        working-directory: environments/prod
+        working-directory: platform/prod
 
     steps:
       - uses: actions/checkout@v4
@@ -1049,7 +1579,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: prod-tfplan
-          path: environments/prod/tfplan
+          path: platform/prod/tfplan
           retention-days: 1
 
   apply-prod:
@@ -1059,7 +1589,7 @@ jobs:
     environment: prod
     defaults:
       run:
-        working-directory: environments/prod
+        working-directory: platform/prod
 
     steps:
       - uses: actions/checkout@v4
@@ -1078,7 +1608,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: prod-tfplan
-          path: environments/prod/
+          path: platform/prod/
 
       - name: Terraform Init
         run: terraform init -input=false
@@ -1105,8 +1635,8 @@ jobs:
 
 Before running any Terraform:
 
-- [ ] `flow-dev` subscription created by TOMRA infrastructure team
-- [ ] State storage account `stflowdevtfstate001` created in `rg-flow-tfstate-dev-gwc` (manual, one-time — see Step 0)
+- [ ] `flow-nonprod` and `flow-prod` subscriptions provisioned by the infrastructure team
+- [ ] State storage account created in `rg-flow-tfstate-gwc` (manual, one-time — see Step 0)
 - [ ] App Registration `sp-flow-github-dev` created with OIDC federated credential
 - [ ] `sp-flow-github-dev` assigned Contributor on `flow-dev` subscription
 - [ ] `sp-flow-github-dev` assigned Reader on platform connectivity subscription (to read hub VNet)
@@ -1168,7 +1698,7 @@ Repeat for sit, uat, prod by changing the variable values.
 ### Step 1 — Clone the repository and create your first branch
 
 ```bash
-git clone https://github.com/TOMRA-Group/flow-landing-zone.git
+git clone https://github.com/your-github-org/flow-landing-zone.git
 cd flow-landing-zone
 
 # Never work directly on main — always a feature branch
@@ -1177,16 +1707,26 @@ git checkout -b feature/initial-dev-setup
 
 ---
 
-### Step 2 — Fill in the TODO values in dev/terraform.tfvars
+### Step 2 — Fill in terraform.tfvars for each layer
 
-Open `environments/dev/terraform.tfvars` and replace all `TODO:` values with the real values from the platform team (subscription IDs, VNet names, Log Analytics workspace ID, IPAM address space).
+The three-layer structure has three `terraform.tfvars` files:
+
+| File | What to fill in |
+|------|----------------|
+| `shared-foundation/nonprod/terraform.tfvars` | IPAM address space (`10.162.7.0/24`), hub VNet name, subnet prefixes |
+| `platform/nonprod/terraform.tfvars` | Log Analytics workspace ID, location, tags |
+| `integrations/<name>/nonprod/terraform.dev.tfvars` | Integration-specific settings (queue names, environment tag) |
+
+Replace all `TODO:` values with the real values from the platform team (subscription IDs, VNet names, Log Analytics workspace ID, IPAM address space).
 
 ---
 
-### Step 3 — Run Terraform locally to validate (no apply yet)
+### Step 3 — Run Terraform locally to validate Layer 1 first (no apply yet)
+
+Always start with Layer 1 — it has no upstream dependencies.
 
 ```bash
-cd environments/dev
+cd shared-foundation/nonprod
 
 # Initialise — downloads providers and connects to state backend
 terraform init
@@ -1194,7 +1734,16 @@ terraform init
 # Validate syntax
 terraform validate
 
-# See what Terraform will create — read only, safe to run
+# Preview what will be created — read only, safe to run
+terraform plan -var-file=terraform.tfvars
+```
+
+Then validate Layer 2 (which reads Layer 1 state — Layer 1 must be deployed first):
+
+```bash
+cd ../../platform/nonprod
+terraform init
+terraform validate
 terraform plan -var-file=terraform.tfvars
 ```
 
@@ -1208,33 +1757,33 @@ Read the plan output carefully:
 ### Step 4 — Raise a pull request
 
 ```bash
-git add environments/dev/ shared-foundation/ modules/
-git commit -m "feat: initial DEV environment setup — spoke network, Key Vault, Service Bus"
+git add shared-foundation/ platform/ modules/
+git commit -m "feat: initial non-prod setup — spoke network, APIM, Key Vault, Service Bus"
 git push origin feature/initial-dev-setup
 ```
 
 Open a pull request on GitHub: `feature/initial-dev-setup → main`
 
 The `pr-validate.yml` workflow runs automatically:
-- Terraform format check
-- Terraform validate
+- Terraform format check (all layers)
+- Terraform validate (Layers 1 and 2)
 - tflint
 - tfsec
 
-If all pass, request review from a team member (for the first PROD-bound change).
+If all pass, request review from a senior team member.
 
 ---
 
-### Step 5 — Merge triggers DEV deploy
+### Step 5 — Merge triggers Layer 1 + Layer 2 deploy
 
-Once the PR is approved and merged to `main`, the `deploy-dev.yml` workflow runs automatically:
+Once the PR is approved and merged to `main`, two workflows run automatically (triggered by path filters):
 
-1. Authenticates to Azure via OIDC (no password)
-2. `terraform init` — connects to state in `stflowdevtfstate001`
-3. `terraform plan` — shows what will be created
-4. `terraform apply` — creates the resources
+1. `foundation-nonprod.yml` — deploys spoke VNet, subnets, NSGs, VNet peering
+2. `platform-nonprod.yml` — reads Layer 1 state, deploys APIM, Key Vault, Service Bus namespace
 
-Watch it run under **Actions** in GitHub. First deployment creates ~15–20 resources (resource group, VNet, 3 subnets, 3 NSGs, VNet peering, Key Vault, private endpoint, Service Bus, queues, diagnostic settings, alert rules).
+Watch them run under **Actions** in GitHub. Layer 1 must complete before Layer 2 starts. First full deployment creates ~25–30 resources across both layers.
+
+> The VNet peering step requires the platform networking team to accept the peering on the hub side before DNS resolution works. Raise this request as soon as Layer 1 completes.
 
 ---
 
@@ -1247,7 +1796,11 @@ git tag release/sit-20260815
 git push origin release/sit-20260815
 ```
 
-This triggers `deploy-sit.yml`. GitHub pauses and asks the SIT reviewer to approve. After approval, the same Terraform code runs against `flow-sit` with SIT variable values.
+**This creates a tag, not a branch. No pull request is needed.** A tag is a fixed label pointing to the exact commit currently on `main` — it does not move. It is visible in GitHub under **Tags** (not Branches). Nothing in your working directory changes.
+
+A pull request was already raised and approved when the code was merged to `main`. Promotion to SIT, UAT, and PROD is just tagging that same commit — there is no new code and nothing to review via PR. The approval happens inside GitHub Actions at the environment protection gate, not via a PR.
+
+Pushing the tag triggers the integration deploy workflow (the `tags: ['release/sit-*']` filter in the workflow file matches). GitHub pauses at the `sit` environment protection rule and asks the QA lead to approve. After approval, the same Terraform code that ran in DEV runs again with `terraform.sit.tfvars` values — same code, different variable file.
 
 ---
 
@@ -1260,7 +1813,7 @@ git tag release/prod-20260901
 git push origin release/prod-20260901
 ```
 
-This triggers `deploy-prod.yml`. GitHub pauses at the `prod` environment protection rule. The TOMRA Platform Admin reviews the Terraform plan artefact, then approves. Apply runs.
+This triggers `platform-prod.yml` (and the relevant integration deploy workflows). GitHub pauses at the `prod` environment protection rule. The Platform Admin reviews the Terraform plan artefact, then approves. Apply runs.
 
 ---
 
@@ -1311,4 +1864,323 @@ terraform fmt -recursive
 
 ---
 
-*This guide covers the DEV environment end to end. SIT, UAT, and PROD follow the same pattern with stricter variable values and approval gates.*
+*This guide covers the initial platform setup end to end. SIT, UAT, and PROD follow the same pattern with stricter variable values and approval gates.*
+
+---
+
+## PART 6 — HOW TO ADD A NEW INTEGRATION
+
+This is the most frequent task on this platform. An integration is one business flow — for example, a Tamtron scale sending delivery data to IFS Cloud. Each integration lives in its own folder under `integrations/` and has its own Terraform state. Adding one does not touch Layer 1 or Layer 2.
+
+### What "adding an integration" means in practice
+
+| Task | Where it happens | Touches Layer 1? | Touches Layer 2? |
+|------|-----------------|-----------------|-----------------|
+| New Logic App workflow | `integrations/<name>/` | No | No |
+| New Service Bus queue | `integrations/<name>/` | No | No |
+| New Function App | `integrations/<name>/` | No | No |
+| New CosmosDB collection | `integrations/<name>/` | No | No |
+| New APIM API definition | `integrations/<name>/` (reads APIM ID from Layer 2) | No | No |
+| Expand spoke subnet | `shared-foundation/nonprod/` | **Yes** | No |
+| Add a new shared service (e.g. Event Grid domain) | `platform/nonprod/` | No | **Yes** |
+
+The key rule: **Layer 3 only adds. It never replaces what Layer 2 already manages.**
+
+---
+
+### Step-by-step: Add a new integration
+
+#### 1. Copy the template folder
+
+```bash
+cd integrations/
+cp -r _template/ my-new-integration/
+```
+
+Your folder structure is now:
+
+```
+integrations/
+├── _template/              (keep — next developer needs this)
+└── my-new-integration/
+    ├── nonprod/
+    │   ├── main.tf         ← edit this
+    │   ├── variables.tf    ← edit this
+    │   ├── backend.tf      ← edit this
+    │   ├── versions.tf     ← leave unchanged
+    │   ├── terraform.dev.tfvars
+    │   ├── terraform.sit.tfvars
+    │   └── terraform.uat.tfvars
+    └── prod/
+        └── ...
+```
+
+---
+
+#### 2. Edit backend.tf — give this integration its own state key
+
+Each integration needs a unique state key so its state is isolated from all other integrations.
+
+```hcl
+# integrations/my-new-integration/nonprod/backend.tf
+
+terraform {
+  backend "azurerm" {
+    resource_group_name  = "rg-flow-tfstate-gwc"
+    storage_account_name = "stflowtfstate001"
+    container_name       = "tfstate"
+    key                  = "integrations/my-new-integration/nonprod/terraform.tfstate"
+    # ↑ This key is unique per integration — change it for every new folder
+  }
+}
+```
+
+---
+
+#### 3. Edit main.tf — declare only what this integration needs
+
+The `terraform_remote_state` block at the top is identical in every integration — it is how you read the APIM ID, Key Vault ID, and Service Bus namespace from Layer 2. Do not change it.
+
+Below the `locals {}` block, add or remove resource blocks to match what the integration actually needs. Three examples follow.
+
+---
+
+**Example A — Logic App only (simplest pattern)**
+
+An integration that polls a REST API and writes to IFS Cloud. No queue needed.
+
+```hcl
+# integrations/my-new-integration/nonprod/main.tf
+# (terraform_remote_state block and locals from _template — unchanged)
+
+module "logic_app" {
+  source = "../../../modules/logic-app-workflow"
+
+  name                       = "la-flow-my-new-integration-${var.environment}"
+  resource_group_name        = local.rg_name
+  location                   = var.location
+  subnet_app_id              = local.subnet_app_id
+  key_vault_id               = local.key_vault_id
+  service_bus_namespace      = local.sb_namespace_name
+  log_analytics_workspace_id = local.log_analytics_ws_id
+  tags                       = var.tags
+}
+```
+
+That's it. One module call. Terraform will create one Logic App Standard resource and its associated storage account and app service plan, wired to the shared Key Vault and Log Analytics workspace.
+
+---
+
+**Example B — Logic App + Service Bus queue (event-driven pattern)**
+
+An integration that receives messages from a plant system and forwards them to IFS. The queue decouples the two systems.
+
+```hcl
+# integrations/my-new-integration/nonprod/main.tf
+# (terraform_remote_state block and locals unchanged)
+
+# Queue on the shared Service Bus namespace
+module "queue_inbound" {
+  source = "../../../modules/service-bus-queue"
+
+  name         = "my-new-integration-inbound"
+  namespace_id = local.sb_namespace_id
+
+  config = {
+    max_size_megabytes                   = 1024
+    default_message_ttl                  = "P14D"
+    dead_lettering_on_message_expiration = true
+  }
+}
+
+# Logic App reads from the queue and sends to IFS
+module "logic_app" {
+  source = "../../../modules/logic-app-workflow"
+
+  name                       = "la-flow-my-new-integration-${var.environment}"
+  resource_group_name        = local.rg_name
+  location                   = var.location
+  subnet_app_id              = local.subnet_app_id
+  key_vault_id               = local.key_vault_id
+  service_bus_namespace      = local.sb_namespace_name
+  log_analytics_workspace_id = local.log_analytics_ws_id
+  tags                       = var.tags
+
+  depends_on = [module.queue_inbound]
+}
+```
+
+---
+
+**Example C — Logic App + Function App + CosmosDB (stateful enrichment pattern)**
+
+An integration that receives compliance check requests, enriches them using a Function App (calling an external API), and stores results in CosmosDB for audit.
+
+```hcl
+# integrations/my-new-integration/nonprod/main.tf
+# (terraform_remote_state block and locals unchanged)
+
+module "queue_requests" {
+  source = "../../../modules/service-bus-queue"
+
+  name         = "my-new-integration-requests"
+  namespace_id = local.sb_namespace_id
+  config = {
+    max_size_megabytes                   = 1024
+    default_message_ttl                  = "P7D"
+    dead_lettering_on_message_expiration = true
+  }
+}
+
+# Function App — handles enrichment logic (stateless compute)
+module "function_app" {
+  source = "../../../modules/function-app"
+
+  name                       = "func-flow-my-new-integration-${var.environment}"
+  resource_group_name        = local.rg_name
+  location                   = var.location
+  subnet_app_id              = local.subnet_app_id
+  key_vault_id               = local.key_vault_id
+  log_analytics_workspace_id = local.log_analytics_ws_id
+  tags                       = var.tags
+}
+
+# CosmosDB — stores audit records for this integration only
+module "cosmos" {
+  source = "../../../modules/cosmos-db"
+
+  name                = "cosmos-flow-my-new-integration-${var.environment}"
+  resource_group_name = local.rg_name
+  location            = var.location
+  subnet_pe_id        = local.subnet_pe_id
+  tags                = var.tags
+}
+
+# Logic App — orchestrates the overall flow
+module "logic_app" {
+  source = "../../../modules/logic-app-workflow"
+
+  name                       = "la-flow-my-new-integration-${var.environment}"
+  resource_group_name        = local.rg_name
+  location                   = var.location
+  subnet_app_id              = local.subnet_app_id
+  key_vault_id               = local.key_vault_id
+  service_bus_namespace      = local.sb_namespace_name
+  log_analytics_workspace_id = local.log_analytics_ws_id
+  tags                       = var.tags
+
+  depends_on = [module.queue_requests, module.function_app, module.cosmos]
+}
+```
+
+Notice that APIM, Key Vault, and the Service Bus namespace are **not** declared here — they already exist in Layer 2. This integration only adds the resources specific to its own workload.
+
+---
+
+#### 4. Fill in terraform.dev.tfvars
+
+```hcl
+# integrations/my-new-integration/nonprod/terraform.dev.tfvars
+
+environment = "dev"
+location    = "germanywestcentral"
+
+tags = {
+  environment  = "dev"
+  project      = "flow"
+  workload     = "my-new-integration"
+  managed-by   = "terraform"
+}
+```
+
+Copy to `terraform.sit.tfvars` and `terraform.uat.tfvars`, changing `environment` value only.
+
+---
+
+#### 5. Add the CI/CD trigger workflow
+
+Create one new workflow file for this integration. It calls the reusable `integration-deploy.yml` for each environment gate.
+
+```yaml
+# .github/workflows/deploy-my-new-integration.yml
+
+name: Deploy my-new-integration
+
+on:
+  push:
+    branches: [main]
+    paths: ['integrations/my-new-integration/**', 'modules/**']
+  push:
+    tags: ['release/sit-*', 'release/uat-*', 'release/prod-*']
+
+jobs:
+  # DEV: auto on every merge to main (if integration files changed)
+  deploy-dev:
+    uses: ./.github/workflows/integration-deploy.yml
+    with:
+      integration_name: my-new-integration
+      environment: dev
+      layer_path: nonprod
+    secrets: inherit
+
+  # SIT: triggered by release/sit-* tag; requires QA lead approval
+  deploy-sit:
+    needs: deploy-dev
+    if: startsWith(github.ref, 'refs/tags/release/sit-')
+    uses: ./.github/workflows/integration-deploy.yml
+    with:
+      integration_name: my-new-integration
+      environment: sit
+      layer_path: nonprod
+    secrets: inherit
+
+  # UAT: triggered by release/uat-* tag; requires Integration Architect approval
+  deploy-uat:
+    needs: deploy-sit
+    if: startsWith(github.ref, 'refs/tags/release/uat-')
+    uses: ./.github/workflows/integration-deploy.yml
+    with:
+      integration_name: my-new-integration
+      environment: uat
+      layer_path: nonprod
+    secrets: inherit
+
+  # PROD: triggered by release/prod-* tag; requires Platform Admin approval + 5 min wait
+  deploy-prod:
+    needs: deploy-uat
+    if: startsWith(github.ref, 'refs/tags/release/prod-')
+    uses: ./.github/workflows/integration-deploy.yml
+    with:
+      integration_name: my-new-integration
+      environment: prod
+      layer_path: prod
+    secrets: inherit
+```
+
+---
+
+#### 6. Push and raise a PR
+
+```bash
+git checkout -b feature/add-my-new-integration
+git add integrations/my-new-integration/ .github/workflows/deploy-my-new-integration.yml
+git commit -m "feat: add my-new-integration — Logic App + queue"
+git push origin feature/add-my-new-integration
+```
+
+The `pr-validate.yml` workflow will run format check and tfsec. The new integration's `main.tf` is validated but not applied — apply only happens after merge to `main`.
+
+---
+
+### Summary: what changes when you add an integration
+
+| File / folder | Changed? |
+|--------------|----------|
+| `shared-foundation/` | No |
+| `platform/` | No |
+| `modules/` | Only if you need a new module type |
+| `integrations/my-new-integration/` | Yes — new folder |
+| `.github/workflows/deploy-my-new-integration.yml` | Yes — new file |
+| Any other integration folder | No |
+
+This is the extensibility guarantee of the three-layer architecture. Adding the tenth integration is exactly as simple as adding the first.
